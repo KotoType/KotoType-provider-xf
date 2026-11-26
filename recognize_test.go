@@ -427,6 +427,177 @@ func TestServeEndPauseCancelAndOversizedPCM(t *testing.T) {
 	}
 }
 
+func TestHandshakeAuthRejection(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		wantSubstr []string
+		denySubstr string
+	}{
+		{
+			name:       "401 unauthorized",
+			status:     http.StatusUnauthorized,
+			wantSubstr: []string{"鉴权被拒绝", "401", "请检查接口凭证或系统时间"},
+		},
+		{
+			name:       "403 forbidden",
+			status:     http.StatusForbidden,
+			wantSubstr: []string{"鉴权被拒绝", "403", "请检查接口凭证或系统时间"},
+		},
+		{
+			name:       "502 bad gateway",
+			status:     http.StatusBadGateway,
+			wantSubstr: []string{"握手被拒绝", "502"},
+			denySubstr: "鉴权被拒绝",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KOTOTYPE_XF_APP_ID", "TEST_APP")
+			t.Setenv("KOTOTYPE_XF_APP_KEY", "TEST_KEY")
+			t.Setenv("KOTOTYPE_XF_APP_SECRET", "TEST_SEC")
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "rejected", tc.status)
+			}))
+			real := endpoint
+			endpoint = url.URL{Scheme: "ws", Host: server.Listener.Addr().String(), Path: "/v2/iat"}
+			t.Cleanup(func() {
+				endpoint = real
+				server.Close()
+			})
+
+			err := recognize(context.Background(), Options{}, speaker(1, time.Millisecond), func(string, int) {}, func() {}, 1<<30)
+			if err == nil {
+				t.Fatalf("expected error for HTTP %d", tc.status)
+			}
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("err = %q, want substring %q", err.Error(), sub)
+				}
+			}
+			if tc.denySubstr != "" && strings.Contains(err.Error(), tc.denySubstr) {
+				t.Errorf("err = %q, must not contain %q", err.Error(), tc.denySubstr)
+			}
+		})
+	}
+}
+
+func TestTrimIdleMemory(t *testing.T) {
+	trimIdleMemory()
+}
+
+func TestServeConsecutiveSessionsAndIdleTrim(t *testing.T) {
+	origDelay, origFn := idleTrimDelay, idleTrimFunc
+	t.Cleanup(func() {
+		idleTrimDelay = origDelay
+		idleTrimFunc = origFn
+	})
+
+	var trimCount atomic.Int32
+	trimmed := make(chan struct{}, 8)
+	idleTrimDelay = 40 * time.Millisecond
+	idleTrimFunc = func() {
+		trimCount.Add(1)
+		select {
+		case trimmed <- struct{}{}:
+		default:
+		}
+	}
+
+	replies := []string{"第一轮。", "第二轮。", "第三轮。", "第四轮。"}
+	scripts := make([]func(*websocket.Conn), len(replies))
+	for i, text := range replies {
+		text := text
+		scripts[i] = func(conn *websocket.Conn) {
+			hear(conn, 0)
+			hear(conn, 2)
+			say(conn, 1, "apd", nil, "rlt", 2, text)
+		}
+	}
+	connections := fakeService(t, scripts...)
+
+	inR, inW := io.Pipe()
+	events := make(chan Event, 32)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serve(inR, func(ev Event) { events <- ev })
+	}()
+
+	chunk := make([]byte, 1280)
+	runOne := func(wantText string) {
+		t.Helper()
+		_, _ = io.WriteString(inW, "start {}\n")
+		_, _ = fmt.Fprintf(inW, "pcm %d\n", len(chunk))
+		_, _ = inW.Write(chunk)
+		_, _ = io.WriteString(inW, "end\n")
+
+		var gotText string
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-events:
+				if ev.Error != "" {
+					t.Fatalf("unexpected error event: %+v", ev)
+				}
+				if ev.Text != "" {
+					gotText = ev.Text
+				}
+				if ev.Done {
+					if gotText != wantText {
+						t.Fatalf("gotText = %q, want %q", gotText, wantText)
+					}
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for session %q", wantText)
+			}
+		}
+	}
+
+	// Session 1 completes and goes idle -> idle trim must fire once.
+	runOne("第一轮。")
+	select {
+	case <-trimmed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idle memory trim after session 1")
+	}
+	if got := trimCount.Load(); got != 1 {
+		t.Fatalf("trimCount after session 1 = %d, want 1", got)
+	}
+
+	// Consecutive sessions 2 and 3 must stay isolated and trim once idle again.
+	runOne("第二轮。")
+	runOne("第三轮。")
+	select {
+	case <-trimmed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idle memory trim after session 3")
+	}
+	if got := trimCount.Load(); got < 2 {
+		t.Fatalf("trimCount after session 3 = %d, want >= 2", got)
+	}
+
+	// Session 4 followed immediately by EOF must exit cleanly with no post-exit trim.
+	runOne("第四轮。")
+	_ = inW.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not exit cleanly on EOF")
+	}
+	afterExit := trimCount.Load()
+	time.Sleep(80 * time.Millisecond)
+	if got := trimCount.Load(); got != afterExit {
+		t.Fatalf("idle trim fired after serve exit: before=%d after=%d", afterExit, got)
+	}
+	if got := connections.Load(); got != int32(len(replies)) {
+		t.Fatalf("connections = %d, want %d", got, len(replies))
+	}
+}
+
 // TestLive dictates TEST_WAV (16 kHz mono 16-bit) to the real service at
 // microphone speed. TEST_LANGUAGE and TEST_END_PAUSE select Options.
 func TestLive(t *testing.T) {

@@ -63,7 +63,7 @@ func resolveCredentials(o Options) (credentials, error) {
 		c.endpoint = *u
 	}
 	if c.appID == "" || c.key == "" || c.secret == "" {
-		return credentials{}, errors.New("未配置讯飞凭证，请在设置中填写 AppID / APIKey / APISecret 或设置环境变量")
+		return credentials{}, errors.New("未配置服务凭证，请在设置中填写 AppID / AppKey / AppSecret 或设置环境变量")
 	}
 	return c, nil
 }
@@ -158,15 +158,17 @@ type outcome struct {
 
 func connect(ctx context.Context, cred credentials, prefix string, onText func(string, int)) (*connection, error) {
 	// Reconnects must be quick; the microphone keeps queueing meanwhile.
-	dialCtx, cancelDial := context.WithTimeout(ctx, 3*time.Second)
+	dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelDial()
 	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, signedURL(cred), nil)
 	if err != nil {
 		switch {
+		case response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden):
+			return nil, fmt.Errorf("鉴权被拒绝（%s），请检查接口凭证或系统时间", response.Status)
 		case response != nil:
 			return nil, fmt.Errorf("握手被拒绝 %s", response.Status)
 		case dialCtx.Err() != nil && ctx.Err() == nil:
-			return nil, errors.New("3 秒内没有连上")
+			return nil, errors.New("5 秒内没有连上")
 		}
 		return nil, err
 	}

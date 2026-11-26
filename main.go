@@ -65,7 +65,7 @@ func main() {
 	case slices.Contains(os.Args[1:], "--manifest"):
 		authChoices := []Choice{
 			{Value: "", Name: "环境变量 / 默认"},
-			{Value: "custom", Name: "自定义凭证"},
+			{Value: "custom", Name: "自定义服务凭证"},
 		}
 		m := Manifest{
 			ID:      "xf",
@@ -86,28 +86,28 @@ func main() {
 					Key:         "app_id",
 					Label:       "AppID",
 					Type:        "text",
-					Placeholder: "讯飞开放平台 AppID",
+					Placeholder: "自定义服务 / 兼容接口 AppID",
 					When:        &Condition{Key: "auth", Value: "custom"},
 				},
 				{
 					Key:         "app_key",
-					Label:       "APIKey",
+					Label:       "AppKey",
 					Type:        "text",
-					Placeholder: "讯飞开放平台 APIKey",
+					Placeholder: "自定义服务 / 兼容接口 AppKey",
 					When:        &Condition{Key: "auth", Value: "custom"},
 				},
 				{
 					Key:         "app_secret",
-					Label:       "APISecret",
+					Label:       "AppSecret",
 					Type:        "password",
-					Placeholder: "讯飞开放平台 APISecret",
+					Placeholder: "自定义服务 / 兼容接口 AppSecret",
 					When:        &Condition{Key: "auth", Value: "custom"},
 				},
 				{
 					Key:         "endpoint",
 					Label:       "服务地址",
 					Type:        "text",
-					Placeholder: "默认 wss://iat-api.xfyun.cn/v2/iat",
+					Placeholder: "兼容接口 WebSocket 地址（wss://...，留空用默认）",
 					When:        &Condition{Key: "auth", Value: "custom"},
 				},
 			},
@@ -198,6 +198,12 @@ func runServe() {
 	serve(os.Stdin, emit)
 }
 
+// Overridden by tests to verify idle memory trimming without waiting.
+var (
+	idleTrimDelay = 5 * time.Second
+	idleTrimFunc  = trimIdleMemory
+)
+
 func serve(in io.Reader, sendEvent func(Event)) {
 	reader := bufio.NewReader(in)
 	var (
@@ -205,7 +211,59 @@ func serve(in io.Reader, sendEvent func(Event)) {
 		pcmClosed  bool
 		sessCancel context.CancelCauseFunc
 		sessDone   chan struct{}
+
+		trimMu     sync.Mutex
+		trimGen    uint64
+		trimTimer  *time.Timer
+		trimClosed bool
+		trimWG     sync.WaitGroup
 	)
+	cancelTrim := func() uint64 {
+		trimMu.Lock()
+		trimGen++
+		gen := trimGen
+		if trimTimer != nil {
+			trimTimer.Stop()
+			trimTimer = nil
+		}
+		trimMu.Unlock()
+		return gen
+	}
+	scheduleTrim := func(gen uint64) {
+		trimMu.Lock()
+		if trimClosed || trimGen != gen {
+			trimMu.Unlock()
+			return
+		}
+		if trimTimer != nil {
+			trimTimer.Stop()
+		}
+		fn := idleTrimFunc
+		trimTimer = time.AfterFunc(idleTrimDelay, func() {
+			trimMu.Lock()
+			if trimClosed || trimGen != gen {
+				trimMu.Unlock()
+				return
+			}
+			trimTimer = nil
+			trimWG.Add(1)
+			trimMu.Unlock()
+			defer trimWG.Done()
+			fn()
+		})
+		trimMu.Unlock()
+	}
+	defer func() {
+		trimMu.Lock()
+		trimClosed = true
+		if trimTimer != nil {
+			trimTimer.Stop()
+			trimTimer = nil
+		}
+		trimMu.Unlock()
+		trimWG.Wait()
+	}()
+
 	closePCM := func() {
 		if pcmCh != nil && !pcmClosed {
 			close(pcmCh)
@@ -239,6 +297,7 @@ func serve(in io.Reader, sendEvent func(Event)) {
 				sendEvent(Event{Error: "解析识别参数失败：" + uErr.Error(), Done: true})
 				continue
 			}
+			gen := cancelTrim()
 			ctx, cancel := context.WithCancelCause(context.Background())
 			ch := make(chan []byte, 128)
 			done := make(chan struct{})
@@ -280,6 +339,18 @@ func serve(in io.Reader, sendEvent func(Event)) {
 				default:
 					sendEvent(Event{Done: true})
 				}
+			drain:
+				for range cap(ch) {
+					select {
+					case _, ok := <-ch:
+						if !ok {
+							break drain
+						}
+					default:
+						break drain
+					}
+				}
+				scheduleTrim(gen)
 			}()
 
 		case strings.HasPrefix(cmd, "pcm "):
