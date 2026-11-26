@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -53,6 +55,7 @@ type Event struct {
 	Stable  int    `json:"stable,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Silence bool   `json:"silence,omitempty"`
+	Done    bool   `json:"done,omitempty"`
 }
 
 func main() {
@@ -76,6 +79,8 @@ func main() {
 		_ = json.NewEncoder(os.Stdout).Encode(m)
 	case slices.Contains(os.Args[1:], "--recognize"):
 		runRecognize()
+	case slices.Contains(os.Args[1:], "--serve"):
+		runServe()
 	default:
 		fmt.Fprintln(os.Stderr, "kototype-provider-xf: KotoType 语音识别模块（请放置于 KotoType 的 providers 目录中由主程序加载）")
 		os.Exit(2)
@@ -127,6 +132,129 @@ func runRecognize() {
 		emit(Event{Silence: true})
 	case err != nil:
 		emit(Event{Error: err.Error()})
+	}
+}
+
+// runServe keeps the provider process alive across dictation sessions.
+// Stdin commands:
+//   - "start <json>\n"
+//   - "pcm <len>\n" followed by <len> raw PCM bytes
+//   - "end\n" (graceful finish; waits for trailing transcript)
+//   - "cancel\n" (abort active session)
+//
+// EOF on stdin exits cleanly.
+func runServe() {
+	reader := bufio.NewReader(os.Stdin)
+	var (
+		pcmCh      chan []byte
+		pcmClosed  bool
+		sessCancel context.CancelFunc
+		sessDone   chan struct{}
+	)
+	closePCM := func() {
+		if pcmCh != nil && !pcmClosed {
+			close(pcmCh)
+			pcmClosed = true
+		}
+	}
+	waitSession := func(abort bool) {
+		if sessDone == nil {
+			return
+		}
+		if abort && sessCancel != nil {
+			sessCancel()
+		}
+		closePCM()
+		<-sessDone
+		pcmCh, pcmClosed, sessCancel, sessDone = nil, false, nil, nil
+	}
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil && len(line) == 0 {
+			waitSession(true)
+			return
+		}
+		cmd := strings.TrimRight(line, "\r\n")
+		switch {
+		case strings.HasPrefix(cmd, "start "):
+			waitSession(true)
+			var req Request
+			if uErr := json.Unmarshal([]byte(strings.TrimPrefix(cmd, "start ")), &req); uErr != nil {
+				emit(Event{Error: "解析识别参数失败：" + uErr.Error(), Done: true})
+				continue
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			ch := make(chan []byte, 64)
+			done := make(chan struct{})
+			pcmCh, pcmClosed, sessCancel, sessDone = ch, false, cancel, done
+
+			opts := Options{
+				Language: req.Options["language"],
+				Domain:   req.Options["domain"],
+				EndPause: time.Duration(req.EndPauseMs) * time.Millisecond,
+			}
+			go func() {
+				defer close(done)
+				defer cancel()
+				record := func(rctx context.Context, send func([]byte) error, ready func()) error {
+					ready()
+					for {
+						select {
+						case <-rctx.Done():
+							return rctx.Err()
+						case chunk, ok := <-ch:
+							if !ok {
+								return nil
+							}
+							if sendErr := send(chunk); sendErr != nil {
+								return sendErr
+							}
+						}
+					}
+				}
+				rErr := Recognize(ctx, opts, record, func(text string, stable int) {
+					emit(Event{Text: text, Stable: stable})
+				}, func() {})
+				switch {
+				case ctx.Err() != nil:
+					emit(Event{Done: true})
+				case errors.Is(rErr, ErrSilence):
+					emit(Event{Silence: true, Done: true})
+				case rErr != nil:
+					emit(Event{Error: rErr.Error(), Done: true})
+				default:
+					emit(Event{Done: true})
+				}
+			}()
+
+		case strings.HasPrefix(cmd, "pcm "):
+			n, pErr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(cmd, "pcm ")))
+			if pErr != nil || n < 0 {
+				continue
+			}
+			buf := make([]byte, n)
+			if _, rErr := io.ReadFull(reader, buf); rErr != nil {
+				waitSession(true)
+				return
+			}
+			if pcmCh != nil && !pcmClosed && sessDone != nil {
+				select {
+				case pcmCh <- buf:
+				case <-sessDone:
+				}
+			}
+
+		case cmd == "end":
+			waitSession(false)
+
+		case cmd == "cancel":
+			waitSession(true)
+		}
+		if err != nil {
+			waitSession(true)
+			return
+		}
 	}
 }
 
