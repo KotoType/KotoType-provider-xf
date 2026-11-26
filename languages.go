@@ -63,6 +63,13 @@ type Options struct {
 	// each utterance after its default ~1.8 s pause, and a new connection
 	// picks up the next one.
 	EndPause time.Duration
+	// Optional credential/endpoint overrides (fall back to environment variables
+	// KOTOTYPE_XF_APP_ID / KOTOTYPE_XF_APP_KEY / KOTOTYPE_XF_APP_SECRET /
+	// KOTOTYPE_XF_ENDPOINT, then built-in defaults).
+	AppID     string
+	AppKey    string
+	AppSecret string
+	Endpoint  string
 }
 
 // business builds the first frame's model parameters the way the official

@@ -42,6 +42,7 @@ type Manifest struct {
 	ID      string  `json:"id"`
 	Name    string  `json:"name"`
 	Version string  `json:"version,omitempty"`
+	Serve   bool    `json:"serve,omitempty"`
 	Fields  []Field `json:"fields,omitempty"`
 }
 
@@ -65,6 +66,7 @@ func main() {
 			ID:      "xf",
 			Name:    "讯飞输入法语音",
 			Version: version,
+			Serve:   true,
 			Fields: []Field{
 				{Key: "language", Label: "语言", Type: "select", Choices: Languages},
 				{
@@ -101,11 +103,7 @@ func runRecognize() {
 			return
 		}
 	}
-	opts := Options{
-		Language: req.Options["language"],
-		Domain:   req.Options["domain"],
-		EndPause: time.Duration(req.EndPauseMs) * time.Millisecond,
-	}
+	opts := optionsFromRequest(req)
 	record := func(ctx context.Context, send func([]byte) error, ready func()) error {
 		ready()
 		buf := make([]byte, 1280)
@@ -135,16 +133,34 @@ func runRecognize() {
 	}
 }
 
+const maxPCMChunk = 1 << 20 // 1 MiB safety cap per framed PCM chunk.
+
+func optionsFromRequest(req Request) Options {
+	return Options{
+		Language:  req.Options["language"],
+		Domain:    req.Options["domain"],
+		EndPause:  time.Duration(req.EndPauseMs) * time.Millisecond,
+		AppID:     req.Options["app_id"],
+		AppKey:    req.Options["app_key"],
+		AppSecret: req.Options["app_secret"],
+		Endpoint:  req.Options["endpoint"],
+	}
+}
+
 // runServe keeps the provider process alive across dictation sessions.
 // Stdin commands:
 //   - "start <json>\n"
 //   - "pcm <len>\n" followed by <len> raw PCM bytes
-//   - "end\n" (graceful finish; waits for trailing transcript)
-//   - "cancel\n" (abort active session)
+//   - "end\n" (graceful finish; closes audio input without blocking cancel)
+//   - "cancel\n" (abort active session immediately)
 //
 // EOF on stdin exits cleanly.
 func runServe() {
-	reader := bufio.NewReader(os.Stdin)
+	serve(os.Stdin, emit)
+}
+
+func serve(in io.Reader, sendEvent func(Event)) {
+	reader := bufio.NewReader(in)
 	var (
 		pcmCh      chan []byte
 		pcmClosed  bool
@@ -181,7 +197,7 @@ func runServe() {
 			waitSession(true)
 			var req Request
 			if uErr := json.Unmarshal([]byte(strings.TrimPrefix(cmd, "start ")), &req); uErr != nil {
-				emit(Event{Error: "解析识别参数失败：" + uErr.Error(), Done: true})
+				sendEvent(Event{Error: "解析识别参数失败：" + uErr.Error(), Done: true})
 				continue
 			}
 			ctx, cancel := context.WithCancel(context.Background())
@@ -189,11 +205,7 @@ func runServe() {
 			done := make(chan struct{})
 			pcmCh, pcmClosed, sessCancel, sessDone = ch, false, cancel, done
 
-			opts := Options{
-				Language: req.Options["language"],
-				Domain:   req.Options["domain"],
-				EndPause: time.Duration(req.EndPauseMs) * time.Millisecond,
-			}
+			opts := optionsFromRequest(req)
 			go func() {
 				defer close(done)
 				defer cancel()
@@ -214,24 +226,26 @@ func runServe() {
 					}
 				}
 				rErr := Recognize(ctx, opts, record, func(text string, stable int) {
-					emit(Event{Text: text, Stable: stable})
+					sendEvent(Event{Text: text, Stable: stable})
 				}, func() {})
 				switch {
 				case ctx.Err() != nil:
-					emit(Event{Done: true})
+					sendEvent(Event{Done: true})
 				case errors.Is(rErr, ErrSilence):
-					emit(Event{Silence: true, Done: true})
+					sendEvent(Event{Silence: true, Done: true})
 				case rErr != nil:
-					emit(Event{Error: rErr.Error(), Done: true})
+					sendEvent(Event{Error: rErr.Error(), Done: true})
 				default:
-					emit(Event{Done: true})
+					sendEvent(Event{Done: true})
 				}
 			}()
 
 		case strings.HasPrefix(cmd, "pcm "):
 			n, pErr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(cmd, "pcm ")))
-			if pErr != nil || n < 0 {
-				continue
+			if pErr != nil || n < 0 || n > maxPCMChunk {
+				sendEvent(Event{Error: "无效的音频帧长度", Done: true})
+				waitSession(true)
+				return
 			}
 			buf := make([]byte, n)
 			if _, rErr := io.ReadFull(reader, buf); rErr != nil {
@@ -246,7 +260,9 @@ func runServe() {
 			}
 
 		case cmd == "end":
-			waitSession(false)
+			// Non-blocking: let the active session finish trailing results while
+			// keeping stdin responsive to an immediate "cancel" or next "start".
+			closePCM()
 
 		case cmd == "cancel":
 			waitSession(true)

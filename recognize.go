@@ -1,4 +1,4 @@
-// Package asr talks to the iFlytek input-method dictation service.
+// Command kototype-provider-xf talks to the iFlytek dictation WebSocket service.
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -20,11 +21,47 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const appKey = "15461402826c8360ebcf1270cbba88e5"
-const appSecret = "sH8v2wSSxxHTy1UNfN6dFaSqVjlmR7BB"
+const (
+	defaultAppID     = "100IME"
+	defaultAppKey    = "15461402826c8360ebcf1270cbba88e5"
+	defaultAppSecret = "sH8v2wSSxxHTy1UNfN6dFaSqVjlmR7BB"
+)
 
 // Replaced by tests with a local server.
 var endpoint = url.URL{Scheme: "wss", Host: "100ime-iat-api.xfyun.cn", Path: "/v2/iat"}
+
+type credentials struct {
+	appID    string
+	key      string
+	secret   string
+	endpoint url.URL
+}
+
+func resolveCredentials(o Options) (credentials, error) {
+	pick := func(opt, env, fallback string) string {
+		if v := strings.TrimSpace(opt); v != "" {
+			return v
+		}
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+			return v
+		}
+		return fallback
+	}
+	c := credentials{
+		appID:    pick(o.AppID, "KOTOTYPE_XF_APP_ID", defaultAppID),
+		key:      pick(o.AppKey, "KOTOTYPE_XF_APP_KEY", defaultAppKey),
+		secret:   pick(o.AppSecret, "KOTOTYPE_XF_APP_SECRET", defaultAppSecret),
+		endpoint: endpoint,
+	}
+	if raw := pick(o.Endpoint, "KOTOTYPE_XF_ENDPOINT", ""); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return credentials{}, fmt.Errorf("无效的服务地址：%q", raw)
+		}
+		c.endpoint = *u
+	}
+	return c, nil
+}
 
 type recognitionReply struct {
 	Code    int    `json:"code"`
@@ -45,12 +82,12 @@ type recognitionReply struct {
 	} `json:"data"`
 }
 
-func signedURL() string {
-	u := endpoint
+func signedURL(cred credentials) string {
+	u := cred.endpoint
 	date := time.Now().UTC().Format(http.TimeFormat)
-	mac := hmac.New(sha256.New, []byte(appSecret))
+	mac := hmac.New(sha256.New, []byte(cred.secret))
 	fmt.Fprintf(mac, "host: %s\ndate: %s\nGET %s HTTP/1.1", u.Host, date, u.Path)
-	auth := fmt.Sprintf(`hmac username="%s", algorithm="hmac-sha256", headers="host date request-line", signature="%s"`, appKey, base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	auth := fmt.Sprintf(`hmac username="%s", algorithm="hmac-sha256", headers="host date request-line", signature="%s"`, cred.key, base64.StdEncoding.EncodeToString(mac.Sum(nil)))
 	u.RawQuery = url.Values{"host": {u.Host}, "date": {date}, "authorization": {base64.StdEncoding.EncodeToString([]byte(auth))}}.Encode()
 	return u.String()
 }
@@ -114,11 +151,11 @@ type outcome struct {
 	err   error
 }
 
-func connect(ctx context.Context, prefix string, onText func(string, int)) (*connection, error) {
+func connect(ctx context.Context, cred credentials, prefix string, onText func(string, int)) (*connection, error) {
 	// Reconnects must be quick; the microphone keeps queueing meanwhile.
 	dialCtx, cancelDial := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelDial()
-	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, signedURL(), nil)
+	conn, response, err := websocket.DefaultDialer.DialContext(dialCtx, signedURL(cred), nil)
 	if err != nil {
 		switch {
 		case response != nil:
@@ -219,12 +256,16 @@ func Recognize(ctx context.Context, options Options, record Recorder, onText fun
 }
 
 func recognize(ctx context.Context, options Options, record Recorder, onText func(string, int), ready func(), connectionBytes int) error {
+	cred, err := resolveCredentials(options)
+	if err != nil {
+		return err
+	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
 	}
 	head := map[string]any{
-		"common":   map[string]any{"app_id": "100IME", "uid": "", "device_id": hex.EncodeToString(id[:])},
+		"common":   map[string]any{"app_id": cred.appID, "uid": "", "device_id": hex.EncodeToString(id[:])},
 		"business": options.business(),
 	}
 	var current *connection
@@ -268,7 +309,7 @@ func recognize(ctx context.Context, options Options, record Recorder, onText fun
 			return ctx.Err()
 		}
 	}
-	err := record(ctx, func(audio []byte) error {
+	err = record(ctx, func(audio []byte) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -294,7 +335,7 @@ func recognize(ctx context.Context, options Options, record Recorder, onText fun
 		for attempt := 0; ; attempt++ {
 			if current == nil {
 				var err error
-				if current, err = connect(ctx, prefix, onText); err != nil {
+				if current, err = connect(ctx, cred, prefix, onText); err != nil {
 					return fmt.Errorf("连接识别服务失败：%w", err)
 				}
 			}

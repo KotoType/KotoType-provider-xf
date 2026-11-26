@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -213,6 +215,157 @@ func TestEndPauseStopsAfterFirstUtterance(t *testing.T) {
 	}
 }
 
+// wavPCMData walks RIFF chunks properly to extract the "data" payload instead
+// of blindly searching for the ASCII substring "data".
+func wavPCMData(data []byte) ([]byte, error) {
+	if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
+		return nil, errors.New("not a RIFF/WAVE file")
+	}
+	for off := 12; off+8 <= len(data); {
+		id := string(data[off : off+4])
+		size := int(binary.LittleEndian.Uint32(data[off+4 : off+8]))
+		start := off + 8
+		if size < 0 || start+size > len(data) {
+			return nil, fmt.Errorf("truncated %q chunk", id)
+		}
+		if id == "data" {
+			return data[start : start+size], nil
+		}
+		off = start + size
+		if size%2 == 1 {
+			off++ // RIFF chunks are word-aligned.
+		}
+	}
+	return nil, errors.New("missing data chunk")
+}
+
+func TestWavPCMDataSkipsMetadataChunks(t *testing.T) {
+	var wav bytes.Buffer
+	wav.WriteString("RIFF")
+	_ = binary.Write(&wav, binary.LittleEndian, uint32(0))
+	wav.WriteString("WAVE")
+	// Metadata chunk whose payload contains the literal bytes "data".
+	wav.WriteString("LIST")
+	_ = binary.Write(&wav, binary.LittleEndian, uint32(8))
+	wav.WriteString("metadata")
+	// Actual PCM data chunk.
+	want := []byte{1, 2, 3, 4, 5, 6}
+	wav.WriteString("data")
+	_ = binary.Write(&wav, binary.LittleEndian, uint32(len(want)))
+	wav.Write(want)
+
+	got, err := wavPCMData(wav.Bytes())
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("wavPCMData = %v, %v; want %v", got, err, want)
+	}
+}
+
+func TestResolveCredentialsOverride(t *testing.T) {
+	t.Setenv("KOTOTYPE_XF_APP_ID", "ENV_APP")
+	t.Setenv("KOTOTYPE_XF_APP_KEY", "ENV_KEY")
+	t.Setenv("KOTOTYPE_XF_APP_SECRET", "ENV_SEC")
+	t.Setenv("KOTOTYPE_XF_ENDPOINT", "wss://example.test/v2/iat")
+
+	cred, err := resolveCredentials(Options{AppID: "OPT_APP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cred.appID != "OPT_APP" || cred.key != "ENV_KEY" || cred.secret != "ENV_SEC" || cred.endpoint.Host != "example.test" {
+		t.Fatalf("unexpected credentials: %+v", cred)
+	}
+}
+
+func TestServeEndPauseCancelAndOversizedPCM(t *testing.T) {
+	fakeService(t, func(conn *websocket.Conn) {
+		hear(conn, 0)
+		say(conn, 1, "apd", nil, "rlt", 2, "自动停顿。")
+		hear(conn, 2)
+	}, func(conn *websocket.Conn) {
+		// Second session stalls after end so cancel must interrupt it promptly.
+		hear(conn, 0)
+		hear(conn, 2)
+		time.Sleep(5 * time.Second)
+	})
+
+	inR, inW := io.Pipe()
+	events := make(chan Event, 32)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serve(inR, func(ev Event) { events <- ev })
+	}()
+
+	// Session 1: EndPause finishes on its own without requiring "end".
+	_, _ = io.WriteString(inW, "start {\"end_pause_ms\":1500}\n")
+	chunk := make([]byte, 1280)
+	for range 5 {
+		_, _ = fmt.Fprintf(inW, "pcm %d\n", len(chunk))
+		_, _ = inW.Write(chunk)
+		time.Sleep(10 * time.Millisecond)
+	}
+	var gotText string
+	var sawDone bool
+	deadline := time.After(2 * time.Second)
+	for !sawDone {
+		select {
+		case ev := <-events:
+			if ev.Text != "" {
+				gotText = ev.Text
+			}
+			if ev.Done {
+				sawDone = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for EndPause done event")
+		}
+	}
+	if gotText != "自动停顿。" {
+		t.Fatalf("gotText = %q, want 自动停顿。", gotText)
+	}
+
+	// Session 2: "end" must not block stdin from processing "cancel".
+	_, _ = io.WriteString(inW, "start {}\n")
+	_, _ = fmt.Fprintf(inW, "pcm %d\n", len(chunk))
+	_, _ = inW.Write(chunk)
+	_, _ = io.WriteString(inW, "end\n")
+	time.Sleep(30 * time.Millisecond)
+	cancelStart := time.Now()
+	_, _ = io.WriteString(inW, "cancel\n")
+
+	sawDone = false
+	deadline = time.After(2 * time.Second)
+	for !sawDone {
+		select {
+		case ev := <-events:
+			if ev.Done {
+				sawDone = true
+			}
+		case <-deadline:
+			t.Fatal("cancel while ending timed out (blocked by end)")
+		}
+	}
+	if time.Since(cancelStart) > time.Second {
+		t.Fatalf("cancel took too long: %v", time.Since(cancelStart))
+	}
+
+	// Oversized PCM frame must report an error and exit cleanly.
+	_, _ = fmt.Fprintf(inW, "pcm %d\n", maxPCMChunk+1)
+	select {
+	case ev := <-events:
+		if ev.Error == "" || !ev.Done {
+			t.Fatalf("expected error+done for oversized pcm, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for oversized pcm rejection")
+	}
+	_ = inW.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not exit after oversized pcm")
+	}
+}
+
 // TestLive dictates TEST_WAV (16 kHz mono 16-bit) to the real service at
 // microphone speed. TEST_LANGUAGE and TEST_END_PAUSE select Options.
 func TestLive(t *testing.T) {
@@ -224,8 +377,10 @@ func TestLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	at := bytes.Index(data, []byte("data"))
-	pcm := data[at+8 : at+8+int(binary.LittleEndian.Uint32(data[at+4:]))]
+	pcm, err := wavPCMData(data)
+	if err != nil {
+		t.Fatal(err)
+	}
 	options := Options{Language: os.Getenv("TEST_LANGUAGE")}
 	options.EndPause, _ = time.ParseDuration(os.Getenv("TEST_END_PAUSE"))
 	started := time.Now()
