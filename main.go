@@ -31,11 +31,12 @@ type Condition struct {
 }
 
 type Field struct {
-	Key     string     `json:"key"`
-	Label   string     `json:"label"`
-	Type    string     `json:"type,omitempty"`
-	Choices []Choice   `json:"choices,omitempty"`
-	When    *Condition `json:"when,omitempty"`
+	Key         string     `json:"key"`
+	Label       string     `json:"label"`
+	Type        string     `json:"type,omitempty"`
+	Placeholder string     `json:"placeholder,omitempty"`
+	Choices     []Choice   `json:"choices,omitempty"`
+	When        *Condition `json:"when,omitempty"`
 }
 
 type Manifest struct {
@@ -62,9 +63,13 @@ type Event struct {
 func main() {
 	switch {
 	case slices.Contains(os.Args[1:], "--manifest"):
+		authChoices := []Choice{
+			{Value: "", Name: "环境变量 / 默认"},
+			{Value: "custom", Name: "自定义凭证"},
+		}
 		m := Manifest{
 			ID:      "xf",
-			Name:    "讯飞输入法语音",
+			Name:    "讯飞语音识别",
 			Version: version,
 			Serve:   true,
 			Fields: []Field{
@@ -75,6 +80,35 @@ func main() {
 					Type:    "select",
 					Choices: Domains,
 					When:    &Condition{Key: "language", Value: ""},
+				},
+				{Key: "auth", Label: "接口凭证", Type: "select", Choices: authChoices},
+				{
+					Key:         "app_id",
+					Label:       "AppID",
+					Type:        "text",
+					Placeholder: "讯飞开放平台 AppID",
+					When:        &Condition{Key: "auth", Value: "custom"},
+				},
+				{
+					Key:         "app_key",
+					Label:       "APIKey",
+					Type:        "text",
+					Placeholder: "讯飞开放平台 APIKey",
+					When:        &Condition{Key: "auth", Value: "custom"},
+				},
+				{
+					Key:         "app_secret",
+					Label:       "APISecret",
+					Type:        "password",
+					Placeholder: "讯飞开放平台 APISecret",
+					When:        &Condition{Key: "auth", Value: "custom"},
+				},
+				{
+					Key:         "endpoint",
+					Label:       "服务地址",
+					Type:        "text",
+					Placeholder: "默认 wss://iat-api.xfyun.cn/v2/iat",
+					When:        &Condition{Key: "auth", Value: "custom"},
 				},
 			},
 		}
@@ -135,16 +169,21 @@ func runRecognize() {
 
 const maxPCMChunk = 1 << 20 // 1 MiB safety cap per framed PCM chunk.
 
+var errPCMBacklog = errors.New("音频发送积压，已中止当前识别")
+
 func optionsFromRequest(req Request) Options {
-	return Options{
-		Language:  req.Options["language"],
-		Domain:    req.Options["domain"],
-		EndPause:  time.Duration(req.EndPauseMs) * time.Millisecond,
-		AppID:     req.Options["app_id"],
-		AppKey:    req.Options["app_key"],
-		AppSecret: req.Options["app_secret"],
-		Endpoint:  req.Options["endpoint"],
+	opts := Options{
+		Language: req.Options["language"],
+		Domain:   req.Options["domain"],
+		EndPause: time.Duration(req.EndPauseMs) * time.Millisecond,
 	}
+	if req.Options["auth"] == "custom" {
+		opts.AppID = req.Options["app_id"]
+		opts.AppKey = req.Options["app_key"]
+		opts.AppSecret = req.Options["app_secret"]
+		opts.Endpoint = req.Options["endpoint"]
+	}
+	return opts
 }
 
 // runServe keeps the provider process alive across dictation sessions.
@@ -164,7 +203,7 @@ func serve(in io.Reader, sendEvent func(Event)) {
 	var (
 		pcmCh      chan []byte
 		pcmClosed  bool
-		sessCancel context.CancelFunc
+		sessCancel context.CancelCauseFunc
 		sessDone   chan struct{}
 	)
 	closePCM := func() {
@@ -178,7 +217,7 @@ func serve(in io.Reader, sendEvent func(Event)) {
 			return
 		}
 		if abort && sessCancel != nil {
-			sessCancel()
+			sessCancel(context.Canceled)
 		}
 		closePCM()
 		<-sessDone
@@ -200,15 +239,15 @@ func serve(in io.Reader, sendEvent func(Event)) {
 				sendEvent(Event{Error: "解析识别参数失败：" + uErr.Error(), Done: true})
 				continue
 			}
-			ctx, cancel := context.WithCancel(context.Background())
-			ch := make(chan []byte, 64)
+			ctx, cancel := context.WithCancelCause(context.Background())
+			ch := make(chan []byte, 128)
 			done := make(chan struct{})
 			pcmCh, pcmClosed, sessCancel, sessDone = ch, false, cancel, done
 
 			opts := optionsFromRequest(req)
 			go func() {
 				defer close(done)
-				defer cancel()
+				defer cancel(nil)
 				record := func(rctx context.Context, send func([]byte) error, ready func()) error {
 					ready()
 					for {
@@ -228,7 +267,10 @@ func serve(in io.Reader, sendEvent func(Event)) {
 				rErr := Recognize(ctx, opts, record, func(text string, stable int) {
 					sendEvent(Event{Text: text, Stable: stable})
 				}, func() {})
+				cause := context.Cause(ctx)
 				switch {
+				case errors.Is(cause, errPCMBacklog):
+					sendEvent(Event{Error: errPCMBacklog.Error(), Done: true})
 				case ctx.Err() != nil:
 					sendEvent(Event{Done: true})
 				case errors.Is(rErr, ErrSilence):
@@ -256,6 +298,11 @@ func serve(in io.Reader, sendEvent func(Event)) {
 				select {
 				case pcmCh <- buf:
 				case <-sessDone:
+				default:
+					// Never block stdin on a stalled recognizer; abort the session
+					// asynchronously so subsequent cancel/start commands stay responsive.
+					sessCancel(errPCMBacklog)
+					closePCM()
 				}
 			}
 

@@ -21,14 +21,16 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const (
-	defaultAppID     = "100IME"
-	defaultAppKey    = "15461402826c8360ebcf1270cbba88e5"
-	defaultAppSecret = "sH8v2wSSxxHTy1UNfN6dFaSqVjlmR7BB"
+// Optional build-time defaults injected via -ldflags "-X main.defaultAppID=...".
+var (
+	defaultAppID     = ""
+	defaultAppKey    = ""
+	defaultAppSecret = ""
+	defaultEndpoint  = ""
 )
 
 // Replaced by tests with a local server.
-var endpoint = url.URL{Scheme: "wss", Host: "100ime-iat-api.xfyun.cn", Path: "/v2/iat"}
+var endpoint = url.URL{Scheme: "wss", Host: "iat-api.xfyun.cn", Path: "/v2/iat"}
 
 type credentials struct {
 	appID    string
@@ -45,7 +47,7 @@ func resolveCredentials(o Options) (credentials, error) {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			return v
 		}
-		return fallback
+		return strings.TrimSpace(fallback)
 	}
 	c := credentials{
 		appID:    pick(o.AppID, "KOTOTYPE_XF_APP_ID", defaultAppID),
@@ -53,12 +55,15 @@ func resolveCredentials(o Options) (credentials, error) {
 		secret:   pick(o.AppSecret, "KOTOTYPE_XF_APP_SECRET", defaultAppSecret),
 		endpoint: endpoint,
 	}
-	if raw := pick(o.Endpoint, "KOTOTYPE_XF_ENDPOINT", ""); raw != "" {
+	if raw := pick(o.Endpoint, "KOTOTYPE_XF_ENDPOINT", defaultEndpoint); raw != "" {
 		u, err := url.Parse(raw)
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return credentials{}, fmt.Errorf("无效的服务地址：%q", raw)
 		}
 		c.endpoint = *u
+	}
+	if c.appID == "" || c.key == "" || c.secret == "" {
+		return credentials{}, errors.New("未配置讯飞凭证，请在设置中填写 AppID / APIKey / APISecret 或设置环境变量")
 	}
 	return c, nil
 }

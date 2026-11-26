@@ -6,18 +6,22 @@
 
 将编译好的 `kototype-provider-xf.exe` 放入 KotoType 同目录下的 `providers/` 文件夹（或配置目录下的 `providers/` 文件夹），重启或重新打开 KotoType 设置窗口即可自动识别加载。
 
-## 自定义凭证（可选）
+## 凭证配置
 
-默认内置兼容端点，如需切换为自己的讯飞开放平台凭证，可通过环境变量或请求 `options`（`app_id` / `app_key` / `app_secret` / `endpoint`）覆盖：
+本仓库不包含任何硬编码第三方凭证，构建时通过本地 `.secret`（已加入 `.gitignore`）注入默认凭证，也可在运行时覆盖（优先级从高到低）：
 
-- `KOTOTYPE_XF_APP_ID`
-- `KOTOTYPE_XF_APP_KEY`
-- `KOTOTYPE_XF_APP_SECRET`
-- `KOTOTYPE_XF_ENDPOINT`（例如 `wss://iat-api.xfyun.cn/v2/iat`）
+1. **KotoType 设置界面**：将「接口凭证」切换为「自定义凭证」，填写 `AppID` / `APIKey` / `APISecret`（及可选自定义服务地址）。
+2. **环境变量**：
+   - `KOTOTYPE_XF_APP_ID`
+   - `KOTOTYPE_XF_APP_KEY`
+   - `KOTOTYPE_XF_APP_SECRET`
+   - `KOTOTYPE_XF_ENDPOINT`（可选，默认 `wss://iat-api.xfyun.cn/v2/iat`）
+3. **构建期 `.secret` 注入**：参考 `.secret.example` 在仓库根目录创建 `.secret`。
 
 ## 构建
 
+先复制 `.secret.example` 为 `.secret` 并填入有效凭证（缺少 `.secret` 或必填项时构建会直接失败），然后执行：
+
 ```powershell
-$env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="amd64"
-go build -trimpath -ldflags "-s -w -X main.version=v0.1.0" -o dist/kototype-provider-xf.exe .
+.\build.ps1 -Version v0.1.0
 ```

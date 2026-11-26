@@ -60,6 +60,9 @@ func TestBusinessNeverMixesModelFamilies(t *testing.T) {
 // fakeService points the client at a local server that runs scripts[i] for
 // the i-th connection (the last script repeats) and counts connections.
 func fakeService(t *testing.T, scripts ...func(conn *websocket.Conn)) *atomic.Int32 {
+	t.Setenv("KOTOTYPE_XF_APP_ID", "TEST_APP")
+	t.Setenv("KOTOTYPE_XF_APP_KEY", "TEST_KEY")
+	t.Setenv("KOTOTYPE_XF_APP_SECRET", "TEST_SEC")
 	var connections atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -261,6 +264,14 @@ func TestWavPCMDataSkipsMetadataChunks(t *testing.T) {
 }
 
 func TestResolveCredentialsOverride(t *testing.T) {
+	t.Setenv("KOTOTYPE_XF_APP_ID", "")
+	t.Setenv("KOTOTYPE_XF_APP_KEY", "")
+	t.Setenv("KOTOTYPE_XF_APP_SECRET", "")
+	t.Setenv("KOTOTYPE_XF_ENDPOINT", "")
+	if _, err := resolveCredentials(Options{}); err == nil {
+		t.Fatal("expected error when no credentials are configured")
+	}
+
 	t.Setenv("KOTOTYPE_XF_APP_ID", "ENV_APP")
 	t.Setenv("KOTOTYPE_XF_APP_KEY", "ENV_KEY")
 	t.Setenv("KOTOTYPE_XF_APP_SECRET", "ENV_SEC")
@@ -272,6 +283,56 @@ func TestResolveCredentialsOverride(t *testing.T) {
 	}
 	if cred.appID != "OPT_APP" || cred.key != "ENV_KEY" || cred.secret != "ENV_SEC" || cred.endpoint.Host != "example.test" {
 		t.Fatalf("unexpected credentials: %+v", cred)
+	}
+}
+
+func TestServePCMBacklogDoesNotDeadlockStdin(t *testing.T) {
+	unblock := make(chan struct{})
+	defer close(unblock)
+	fakeService(t, func(conn *websocket.Conn) {
+		// Stall WebSocket reads after opening so pcmCh fills up.
+		<-unblock
+	})
+
+	inR, inW := io.Pipe()
+	events := make(chan Event, 32)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serve(inR, func(ev Event) { events <- ev })
+	}()
+
+	_, _ = io.WriteString(inW, "start {}\n")
+	// Flood more than the 128-frame channel buffer; stdin writes must not deadlock.
+	chunk := make([]byte, 1280)
+	floodDone := make(chan struct{})
+	go func() {
+		defer close(floodDone)
+		for range 200 {
+			_, _ = fmt.Fprintf(inW, "pcm %d\n", len(chunk))
+			_, _ = inW.Write(chunk)
+		}
+	}()
+	select {
+	case <-floodDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve stdin deadlocked while pcmCh was full")
+	}
+
+	var got Event
+	select {
+	case got = <-events:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backlog error event")
+	}
+	if got.Error == "" || !got.Done {
+		t.Fatalf("expected error+done on backlog, got %+v", got)
+	}
+	_ = inW.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not exit after EOF")
 	}
 }
 
